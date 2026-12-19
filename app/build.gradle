@@ -8,8 +8,8 @@ android {
         applicationId 'dev.paanimprobe'
         minSdk 27
         targetSdk 36
-        versionCode 61
-        versionName '61-lx102'
+        versionCode 64
+        versionName '63-lx102'
     }
 
     compileOptions {

@@ -188,6 +188,10 @@ public class HookV14E implements IXposedHookLoadPackage {
     static final AtomicInteger sIdGen = new AtomicInteger(0x7A140000);
     static final AtomicInteger sHideSeq = new AtomicInteger(0);
     static final List<SurfaceControl> sSurfaces = new ArrayList<>();
+    static final java.util.Set<SurfaceControl> sProtectedCloseSurfaces =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<SurfaceControl, Boolean>());
+    static final java.util.IdentityHashMap<View, Integer> sHiddenCardSeqs =
+            new java.util.IdentityHashMap<>();
     static volatile Handler sUiHandler;
     static volatile Handler sCopyHandler;
     static volatile SnapCache sSnapCache;
@@ -465,7 +469,11 @@ public class HookV14E implements IXposedHookLoadPackage {
 
     static Object buildElementTransition(String target, Rect r) {
         try {
-            releaseAllSurfaces();
+            CbBinder prevClose = sActiveCloseBinder;
+            if (prevClose != null && prevClose.closeRequested && prevClose.cardView != null) {
+                scheduleRestoreSourceCard(prevClose.cardView, 450L);
+            }
+            releaseIdleSurfaces();
             Rect screenRect = resolveScreenRect(sCard);
             int screenW = Math.max(1, screenRect.width());
             int screenH = Math.max(1, screenRect.height());
@@ -1133,13 +1141,17 @@ public class HookV14E implements IXposedHookLoadPackage {
         }, delayMs);
     }
 
-    /** 退出结束时恢复真卡片并将隐藏 element surface 的事务挂到下一次 VRI 绘制帧上原子提交。 */
+    /** 退出结束时恢复真卡片并将隐藏 element surface 的事务挂到下一次 VRI 绘制帧上原子提交（支持多卡片并发隐藏）。 */
     static void restoreCardAndHideSurfaceOnDraw(final View fallbackCard, final SurfaceControl sc) {
         runOnUi(new Runnable() {
             @Override
             public void run() {
-                sHideSeq.incrementAndGet();
                 final View card = (fallbackCard != null) ? fallbackCard : sHiddenCard;
+                if (card != null) {
+                    synchronized (sHiddenCardSeqs) {
+                        sHiddenCardSeqs.remove(card);
+                    }
+                }
                 if (sHiddenCard == card || fallbackCard == null) {
                     sHiddenCard = null;
                     sHiddenCardAlpha = 1f;
@@ -1196,7 +1208,7 @@ public class HookV14E implements IXposedHookLoadPackage {
         });
     }
 
-    /** Keep the real PA card from showing underneath the animating element leash. */
+    /** Keep the real source card/icon hidden without disturbing other concurrently animating cards. */
     static void hideSourceCard(final View targetCard) {
         runOnUi(new Runnable() {
             @Override
@@ -1204,13 +1216,9 @@ public class HookV14E implements IXposedHookLoadPackage {
                 final View card = targetCard != null ? targetCard : sCard;
                 if (card == null) return;
                 try {
-                    sHideSeq.incrementAndGet();
-                    if (sHiddenCard != null && sHiddenCard != card) {
-                        try {
-                            sHiddenCard.setAlpha(1f);
-                            sHiddenCard.invalidate();
-                        } catch (Throwable ignored) {
-                        }
+                    int seq = sHideSeq.incrementAndGet();
+                    synchronized (sHiddenCardSeqs) {
+                        sHiddenCardSeqs.put(card, Integer.valueOf(seq));
                     }
                     sHiddenCard = card;
                     sHiddenCardAlpha = card.getAlpha();
@@ -1224,13 +1232,21 @@ public class HookV14E implements IXposedHookLoadPackage {
     }
 
     static void scheduleRestoreSourceCard(final View targetCard, long delay) {
-        final int seq = sHideSeq.get();
+        final View card = targetCard != null ? targetCard : sCard;
+        final int expectedSeq;
+        synchronized (sHiddenCardSeqs) {
+            Integer v = card != null ? sHiddenCardSeqs.get(card) : null;
+            expectedSeq = v != null ? v.intValue() : sHideSeq.get();
+        }
         ui().postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (sHideSeq.get() == seq) {
-                    restoreSourceCard(targetCard);
+                if (card == null) return;
+                synchronized (sHiddenCardSeqs) {
+                    Integer cur = sHiddenCardSeqs.get(card);
+                    if (cur == null || cur.intValue() != expectedSeq) return;
                 }
+                restoreSourceCard(card);
             }
         }, delay);
     }
@@ -1239,23 +1255,46 @@ public class HookV14E implements IXposedHookLoadPackage {
         restoreSourceCard(null);
     }
 
-    /** 恢复时必须强制 alpha 回来：多次 hide 会把记录的 alpha 存成 0，导致卡片「看不见也点不到」。 */
+    /** 恢复指定卡片（fallbackCard != null 时仅恢复该卡片；null 时恢复所有隐藏卡片）。 */
     static void restoreSourceCard(final View fallbackCard) {
         runOnUi(new Runnable() {
             @Override
             public void run() {
-                sHideSeq.incrementAndGet();
-                final View card = sHiddenCard != null ? sHiddenCard : fallbackCard;
+                if (fallbackCard != null) {
+                    synchronized (sHiddenCardSeqs) {
+                        sHiddenCardSeqs.remove(fallbackCard);
+                    }
+                    if (sHiddenCard == fallbackCard) {
+                        sHiddenCard = null;
+                        sHiddenCardAlpha = 1f;
+                    }
+                    try {
+                        fallbackCard.setAlpha(1f);
+                        fallbackCard.invalidate();
+                        log("source card restored alpha=1");
+                    } catch (Throwable t) {
+                        log("source card restore err " + t);
+                    }
+                    return;
+                }
+                List<View> all;
+                synchronized (sHiddenCardSeqs) {
+                    all = new ArrayList<>(sHiddenCardSeqs.keySet());
+                    sHiddenCardSeqs.clear();
+                }
+                if (sHiddenCard != null && !all.contains(sHiddenCard)) all.add(sHiddenCard);
                 sHiddenCard = null;
                 sHiddenCardAlpha = 1f;
-                if (card == null) return;
-                try {
-                    card.setAlpha(1f);
-                    card.invalidate();
-                    log("source card restored alpha=1");
-                } catch (Throwable t) {
-                    log("source card restore err " + t);
+                for (View card : all) {
+                    if (card == null) continue;
+                    try {
+                        card.setAlpha(1f);
+                        card.invalidate();
+                    } catch (Throwable t) {
+                        log("source card restore err " + t);
+                    }
                 }
+                if (!all.isEmpty()) log("source cards restored count=" + all.size());
             }
         });
     }
@@ -1345,6 +1384,11 @@ public class HookV14E implements IXposedHookLoadPackage {
                 if (code == 1) {
                     closeRequested = true;
                     closeInterrupted = false;
+                    if (surface != null) {
+                        synchronized (sProtectedCloseSurfaces) {
+                            sProtectedCloseSurfaces.add(surface);
+                        }
+                    }
                     sActiveCloseBinder = this;
                     sCloseAnimActive = true;
                     sCloseAnimAt = SystemClock.uptimeMillis();
@@ -1383,19 +1427,27 @@ public class HookV14E implements IXposedHookLoadPackage {
                     final View targetCard = cardView != null ? cardView : sCard;
                     if (closeRequested) {
                         closeRequested = false;
+                        if (surface != null) {
+                            synchronized (sProtectedCloseSurfaces) {
+                                sProtectedCloseSurfaces.remove(surface);
+                            }
+                        }
                         if (sActiveCloseBinder == this) {
                             sActiveCloseBinder = null;
                             sCloseAnimActive = false;
                         }
-                        boolean stillCurrent = (sActiveSurface == null || sActiveSurface == surface);
-                        if (!closeInterrupted && stillCurrent) {
+                        final boolean superseded = (sActiveSurface != null && sActiveSurface != surface);
+                        if (!closeInterrupted) {
                             restoreCardAndHideSurfaceOnDraw(targetCard, surface);
                             final CbBinder self = this;
                             ui().postDelayed(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (!self.closeRequested && !sCloseAnimActive) {
+                                    if (!self.closeRequested) {
                                         setSurfaceShown(surface, false);
+                                        if (superseded) {
+                                            destroySurfaceNow(surface);
+                                        }
                                     }
                                 }
                             }, 220L);
@@ -1518,7 +1570,24 @@ public class HookV14E implements IXposedHookLoadPackage {
         }
     }
 
-    /** 新一轮注入开始前，回收上一轮遗留的 element surface（回程已经播完）。 */
+    /** 新一轮注入开始前，只回收未在活跃关闭动画中的旧 surface，保留正在并发缩回的上一轮 surface。 */
+    static void releaseIdleSurfaces() {
+        List<SurfaceControl> toDestroy = new ArrayList<>();
+        synchronized (sSurfaces) {
+            synchronized (sProtectedCloseSurfaces) {
+                for (SurfaceControl sc : sSurfaces) {
+                    if (!sProtectedCloseSurfaces.contains(sc)) {
+                        toDestroy.add(sc);
+                    }
+                }
+            }
+        }
+        for (SurfaceControl sc : toDestroy) {
+            destroySurfaceNow(sc);
+        }
+    }
+
+    /** 全量清理（热重载用）：回收全部 element surface。 */
     static void releaseAllSurfaces() {
         List<SurfaceControl> copy;
         synchronized (sSurfaces) {
@@ -1529,6 +1598,9 @@ public class HookV14E implements IXposedHookLoadPackage {
         }
         synchronized (sSurfaces) {
             sSurfaces.clear();
+        }
+        synchronized (sProtectedCloseSurfaces) {
+            sProtectedCloseSurfaces.clear();
         }
         sActiveSurface = null;
         sElementCallbackStarted = false;
@@ -2935,9 +3007,10 @@ public class HookV14E implements IXposedHookLoadPackage {
         }
     }
 
-    static void sanitizeElementChanges(List<?> chs, boolean homePresent, boolean homeOpening) {
-        if (chs == null || chs.isEmpty()) return;
+    static boolean sanitizeElementChanges(List<?> chs, boolean homePresent, boolean homeOpening, boolean allowParallelMergeOpen) {
+        if (chs == null || chs.isEmpty()) return false;
         boolean keptPaElement = false;
+        boolean keptParallelOpen = false;
         java.util.Iterator<?> it = chs.iterator();
         while (it.hasNext()) {
             Object ch = it.next();
@@ -2956,7 +3029,15 @@ public class HookV14E implements IXposedHookLoadPackage {
                     continue;
                 }
                 if (!isPaElementLeash(leash)) continue;
+                boolean isCloseMode = (mode == 2 || mode == 4);
+                boolean isOpenMode = (mode == 1 || mode == 3);
                 if (!homePresent) {
+                    if (allowParallelMergeOpen && isOpenMode && !keptPaElement) {
+                        keptPaElement = true;
+                        keptParallelOpen = true;
+                        log("SS sanitize: KEPT parallel merge OPEN element mode=" + mode);
+                        continue;
+                    }
                     try {
                         it.remove();
                         log("SS sanitize: removed non-home PA element mode=" + mode);
@@ -2964,8 +3045,6 @@ public class HookV14E implements IXposedHookLoadPackage {
                     }
                     continue;
                 }
-                boolean isCloseMode = (mode == 2 || mode == 4);
-                boolean isOpenMode = (mode == 1 || mode == 3);
                 boolean matchesDirection = homeOpening ? isCloseMode : isOpenMode;
                 if (!matchesDirection || keptPaElement) {
                     try {
@@ -2981,6 +3060,7 @@ public class HookV14E implements IXposedHookLoadPackage {
                 log("SS sanitize err " + t);
             }
         }
+        return keptParallelOpen;
     }
 
     static boolean isRecentsAnimateToHomeNow(ClassLoader wmLoader) {
@@ -3420,7 +3500,18 @@ public class HookV14E implements IXposedHookLoadPackage {
                             if (!homePresent) {
                                 transferPaEstBetweenSamePkgTasks(chs, lp.classLoader);
                             }
-                            sanitizeElementChanges(chs, homePresent, homeOpening);
+                            boolean allowParallelMergeOpen = false;
+                            boolean keptParallelOpen = sanitizeElementChanges(
+                                    chs, homePresent, homeOpening, allowParallelMergeOpen);
+                            if (keptParallelOpen && (mf & 1) == 0) {
+                                try {
+                                    XposedHelpers.callMethod(mti, "setMiuiFlags", Integer.valueOf(mf | 1));
+                                    mf = (Integer) XposedHelpers.callMethod(mti, "getMiuiFlags");
+                                    log("SS parallel merge: set miuiFlags|=1 -> " + mf);
+                                } catch (Throwable flagErr) {
+                                    log("SS parallel merge setMiuiFlags err " + flagErr);
+                                }
+                            }
                             if (homeOpening) {
                                 fixClosingElementGeometry(chs, mti, mf);
                                 mf = (Integer) XposedHelpers.callMethod(mti, "getMiuiFlags");
@@ -4032,7 +4123,24 @@ public class HookV14E implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(recentsCls, "startAnimation", captureHandlerHook);
                 XposedBridge.hookAllMethods(recentsCls, "startRecentsTransition", captureHandlerHook);
                 XposedBridge.hookAllMethods(recentsCls, "startRealRecentsTransition", captureHandlerHook);
-                log("SysUI hooked RecentsTransitionHandler");
+                XposedBridge.hookAllMethods(recentsCls, "mergeAnimation", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object info = null;
+                            for (Object a : param.args) {
+                                if (a != null && a.getClass().getName().equals("android.window.TransitionInfo")) {
+                                    info = a;
+                                    break;
+                                }
+                            }
+                            log("SHELL mergeAnimation infoChanges=" + changesOf(info));
+                        } catch (Throwable t) {
+                            log("SHELL mergeAnimation err " + t);
+                        }
+                    }
+                });
+                log("SysUI hooked RecentsTransitionHandler (+mergeAnimation)");
             }
         } catch (Throwable t) {
             log("SysUI RecentsTransitionHandler hook failed " + t);
