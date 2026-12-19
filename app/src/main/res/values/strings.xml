@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">负一屏动画 V14-E</string>
+    <string name="module_description">V14-E：ElementSurface 路线。PA 点击卡片时把 android.app.ElementSurfaceTransition（卡片矩形/圆角/快照子 SurfaceControl）注入启动 App 的 ActivityOptions，由 system_server 生成带 IS_ELEMENT(0x80000000) 的 Change，从而避开桌面 no-source 接管。分级开关：adb shell settings put secure pa_v14e 0|1|2|3|4|5</string>
+</resources>

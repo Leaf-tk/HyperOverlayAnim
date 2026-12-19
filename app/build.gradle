@@ -1,0 +1,41 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'dev.paanimprobe'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'dev.paanimprobe'
+        minSdk 27
+        targetSdk 36
+        versionCode 61
+        versionName '61-lx102'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    packaging {
+        // libxposed modern 模块声明：META-INF/xposed/{module.prop,java_init.list,scope.list}
+        resources.merges += "META-INF/xposed/*"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+}
+
+dependencies {
+    // libxposed API 102（modern，支持 HookHandle 与热重载）
+    compileOnly 'io.github.libxposed:api:102.0.0'
+}
